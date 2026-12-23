@@ -108,4 +108,13 @@ class GlideCoreTest {
         assertEquals("gemini-helium", GeminiLiveClient.normalizeModel(""))
         assertEquals("gemini-3.5-flash-lite", GeminiLiveClient.normalizeModel("models/gemini-3.5-flash-lite"))
     }
+
+    @Test
+    fun fallbackChainStartsWithPrimaryAndIncludesFlashLite() {
+        val chain = GeminiLiveClient.buildFallbackChain("gemini-3.5-flash-lite")
+        assertEquals("gemini-3.5-flash-lite", chain.first())
+        assertTrue(chain.contains("gemini-helium"))
+        assertTrue(chain.contains("gemini-3.1-flash-lite"))
+        assertEquals(chain.size, chain.distinct().size)
+    }
 }

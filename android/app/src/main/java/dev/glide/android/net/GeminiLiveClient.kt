@@ -4,6 +4,7 @@ import dev.glide.android.core.ActionProtocol
 import dev.glide.android.model.ActionCommand
 import dev.glide.android.model.UiSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -15,8 +16,9 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Direct Android HTTPS client for Google Gemini (`v1beta` generateContent).
- * Uses `gemini-helium` by default (replaces retired `gemini-2.0-flash-live-001`
- * and avoids fragile WebSocket handshake timeouts on mobile networks).
+ * - Uses `gemini-helium` by default (replaces retired `gemini-2.0-flash-live-001`)
+ * - Automatically retries on HTTP 503/429 high-demand spikes and fails over across
+ *   fast Gemini models (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-4-hydrogen`)
  */
 class GeminiLiveClient(
     private val onStatusChange: (Boolean, String) -> Unit,
@@ -24,7 +26,7 @@ class GeminiLiveClient(
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
@@ -69,9 +71,6 @@ class GeminiLiveClient(
             return@withContext emptyList()
         }
 
-        val cleanModel = normalizeModel(model)
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
-
         val histBlock = if (history.isEmpty()) "(none yet)" else history.takeLast(8).joinToString("\n") { "- $it" }
         val parts = JSONArray().put(
             JSONObject().put(
@@ -90,7 +89,7 @@ class GeminiLiveClient(
             )
         }
 
-        val bodyJson = JSONObject()
+        val payloadBytes = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
             .put(
@@ -99,58 +98,87 @@ class GeminiLiveClient(
                     .put("temperature", 0.1)
                     .put("maxOutputTokens", 256),
             )
+            .toString()
 
-        val request = Request.Builder()
-            .url(url)
-            .addHeader("x-goog-api-key", cleanKey)
-            .addHeader("Content-Type", "application/json")
-            .post(bodyJson.toString().toRequestBody(jsonMediaType))
-            .build()
+        val candidatesToTry = buildFallbackChain(model)
+        var lastError = "Gemini request failed."
 
-        try {
-            client.newCall(request).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
+        for ((idx, candidateModel) in candidatesToTry.withIndex()) {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/$candidateModel:generateContent"
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("x-goog-api-key", cleanKey)
+                .addHeader("Content-Type", "application/json")
+                .post(payloadBytes.toRequestBody(jsonMediaType))
+                .build()
+
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        val root = JSONObject(raw)
+                        val candidates = root.optJSONArray("candidates")
+                        if (candidates == null || candidates.length() == 0) {
+                            lastError = "Gemini ($candidateModel) returned no candidates."
+                            return@use
+                        }
+                        val outParts = candidates.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                        val text = buildString {
+                            if (outParts != null) {
+                                for (i in 0 until outParts.length()) {
+                                    val chunk = outParts.optJSONObject(i)?.optString("text").orEmpty()
+                                    if (chunk.isNotEmpty()) appendLine(chunk)
+                                }
+                            }
+                        }.trim()
+                        onStatusChange(true, "Gemini ($candidateModel)")
+                        return@withContext ActionProtocol.parseBlock(text)
+                    }
+
                     val errMsg = runCatching {
                         JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("").ifBlank { raw.take(200) }
-                    val summary = "Gemini HTTP ${resp.code}: $errMsg"
-                    onStatusChange(false, "Gemini HTTP ${resp.code}")
-                    onError(summary)
-                    return@withContext emptyList()
-                }
-                val root = JSONObject(raw)
-                val candidates = root.optJSONArray("candidates")
-                if (candidates == null || candidates.length() == 0) {
-                    onError("Gemini returned no candidates.")
-                    return@withContext emptyList()
-                }
-                val outParts = candidates.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                val text = buildString {
-                    if (outParts != null) {
-                        for (i in 0 until outParts.length()) {
-                            val chunk = outParts.optJSONObject(i)?.optString("text").orEmpty()
-                            if (chunk.isNotEmpty()) appendLine(chunk)
+                    }.getOrDefault("").ifBlank { raw.take(180) }
+                    lastError = "Gemini ($candidateModel) HTTP ${resp.code}: $errMsg"
+
+                    // Fail over immediately on high-demand / rate-limit / unavailable model errors.
+                    if (resp.code == 503 || resp.code == 429 || resp.code == 500 || resp.code == 404) {
+                        onStatusChange(false, "Switching from $candidateModel (${resp.code})…")
+                        if (idx < candidatesToTry.lastIndex) {
+                            delay(250L)
+                            return@use
                         }
+                    } else {
+                        onStatusChange(false, "Gemini HTTP ${resp.code}")
+                        onError(lastError)
+                        return@withContext emptyList()
                     }
-                }.trim()
-                onStatusChange(true, "Gemini ($cleanModel)")
-                ActionProtocol.parseBlock(text)
+                }
+            } catch (exc: Exception) {
+                lastError = "Gemini ($candidateModel) error: ${exc.message ?: exc.javaClass.simpleName}"
+                if (idx < candidatesToTry.lastIndex) {
+                    delay(250L)
+                }
             }
-        } catch (exc: Exception) {
-            val msg = "Gemini error: ${exc.message ?: exc.javaClass.simpleName}"
-            onStatusChange(false, "Gemini unreachable")
-            onError(msg)
-            emptyList()
         }
+
+        onStatusChange(false, "All Gemini models busy")
+        onError(lastError)
+        emptyList()
     }
 
     fun disconnect() = Unit
 
     companion object {
         const val DEFAULT_MODEL = "gemini-helium"
+
+        val FALLBACK_MODELS = listOf(
+            "gemini-helium",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-4-hydrogen",
+        )
 
         fun normalizeModel(raw: String): String {
             val stripped = raw.trim().removePrefix("models/")
@@ -161,6 +189,12 @@ class GeminiLiveClient(
                 stripped.startsWith("gemini-1.5") -> DEFAULT_MODEL
                 else -> stripped
             }
+        }
+
+        fun buildFallbackChain(requested: String): List<String> {
+            val primary = normalizeModel(requested)
+            // Retry primary once only when falling back across distinct models stays fast.
+            return (listOf(primary) + FALLBACK_MODELS).distinct()
         }
     }
 }

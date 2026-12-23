@@ -654,6 +654,36 @@ private fun ProvidersTab(
                         singleLine = true,
                         colors = glideFieldColors(),
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Text("Quick presets (auto-fails over on HTTP 503/429):", color = GlidePalette.TextSecondary, fontSize = 11.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite").forEach { preset ->
+                            val active = settings.geminiLiveModel.trim().removePrefix("models/") == preset
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) GlidePalette.Cyan.copy(alpha = 0.2f) else GlidePalette.SurfaceAlt)
+                                    .border(1.dp, if (active) GlidePalette.Cyan else GlidePalette.Border, RoundedCornerShape(8.dp))
+                                    .clickable { onUpdate { it.copy(geminiLiveModel = preset) } }
+                                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    preset.removePrefix("gemini-"),
+                                    color = if (active) GlidePalette.Cyan else GlidePalette.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

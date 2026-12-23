@@ -252,7 +252,9 @@ class AnthropicProvider(BaseProvider):
 
 
 class GeminiProvider(BaseProvider):
-    """Thin adapter for Google Gemini generateContent API (supports optional masked screenshot)."""
+    """Thin adapter for Google Gemini generateContent API (supports optional masked screenshot + 503 failover)."""
+
+    FALLBACK_MODELS = ("gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen")
 
     def __init__(self, model: str, base_url: str, api_key: str, timeout_s: float = 30.0):
         self.name = "gemini"
@@ -264,7 +266,6 @@ class GeminiProvider(BaseProvider):
     def complete_sync(self, goal: str, snapshot: UiSnapshot, history: list[str]) -> str:
         if not self.api_key:
             raise ProviderError("GEMINI_API_KEY is required for the gemini provider.")
-        url = f"{self.base_url}/models/{self.model}:generateContent?key={self.api_key}"
         parts: list[dict[str, object]] = [
             {"text": _build_user_message(goal, snapshot, history)}
         ]
@@ -277,31 +278,43 @@ class GeminiProvider(BaseProvider):
                     }
                 }
             )
-        payload = {
-            "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 256},
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")[:400]
-            raise ProviderError(f"gemini HTTP {exc.code}: {body}") from exc
-        except Exception as exc:
-            raise ProviderError(f"gemini request failed: {exc}") from exc
+        payload = json.dumps(
+            {
+                "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 256},
+            }
+        ).encode("utf-8")
 
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise ProviderError("gemini returned no candidates.")
-        out_parts = candidates[0].get("content", {}).get("parts") or []
-        return "\n".join(str(p.get("text", "")) for p in out_parts).strip()
+        chain = list(dict.fromkeys([self.model, *self.FALLBACK_MODELS]))
+        last_err = "gemini request failed"
+        for candidate in chain:
+            url = f"{self.base_url}/models/{candidate}:generateContent?key={self.api_key}"
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    last_err = f"gemini ({candidate}) returned no candidates."
+                    continue
+                out_parts = candidates[0].get("content", {}).get("parts") or []
+                return "\n".join(str(p.get("text", "")) for p in out_parts).strip()
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", errors="replace")[:300]
+                last_err = f"gemini ({candidate}) HTTP {exc.code}: {body}"
+                if exc.code in {429, 500, 503, 404}:
+                    continue
+                raise ProviderError(last_err) from exc
+            except Exception as exc:
+                last_err = f"gemini ({candidate}) request failed: {exc}"
+                continue
+        raise ProviderError(last_err)
 
 
 def build_provider(config: BrainConfig) -> BaseProvider:
