@@ -238,9 +238,14 @@ class GlideBrainServer:
                     await self._send_json(
                         writer, {"type": "error", "message": f"Unknown message type: {msg_type}"}
                     )
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
         finally:
             self.active_clients = max(0, self.active_clients - 1)
-            writer.close()
+            try:
+                writer.close()
+            except Exception:
+                pass
 
     async def start(self) -> tuple[str, int]:
         bind_host = self.config.host

@@ -164,6 +164,14 @@ class VoiceLiveEngine(
         return norm in stopPhrases || norm.startsWith("stop ")
     }
 
+    private fun isNoiseOrChatter(text: String): Boolean {
+        val norm = text.trim().lowercase()
+        if (norm.length < 4) return true
+        val words = norm.split(Regex("\\s+")).filter { it.isNotBlank() }
+        val singleCommands = setOf("back", "home", "scroll", "recents", "notifications", "settings")
+        return words.size == 1 && words.first() !in singleCommands
+    }
+
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
             isListening = true
@@ -189,13 +197,13 @@ class VoiceLiveEngine(
             }
             if (!continuousMode) return
             val backoffMs = when (error) {
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 650L
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> 900L
                 SpeechRecognizer.ERROR_NO_MATCH,
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 180L
-                SpeechRecognizer.ERROR_CLIENT -> 400L
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 850L
+                SpeechRecognizer.ERROR_CLIENT -> 750L
                 SpeechRecognizer.ERROR_NETWORK,
-                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 900L
-                else -> 500L
+                SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> 1200L
+                else -> 850L
             }
             scheduleRestart(backoffMs)
         }
@@ -211,10 +219,12 @@ class VoiceLiveEngine(
             if (isStopTrigger(text)) {
                 stopSpeaking()
                 onBargeInStop(text)
+            } else if (isNoiseOrChatter(text)) {
+                if (continuousMode && !isSpeaking) scheduleRestart(500L)
             } else {
                 onFinalUtterance(text)
-                // Always stay armed for the next command or mid-task voice interrupt until STOP.
-                if (continuousMode && !isSpeaking) scheduleRestart(260L)
+                // Calm cooldown before re-arming mic so TTS/room echo does not loop.
+                if (continuousMode && !isSpeaking) scheduleRestart(650L)
             }
         }
 

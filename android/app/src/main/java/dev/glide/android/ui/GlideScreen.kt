@@ -694,6 +694,9 @@ private fun ProvidersTab(
                 ToggleRow("Continuous Listening", "Keep listening across apps until STOP", settings.continuousListening) { v ->
                     onUpdate { it.copy(continuousListening = v) }
                 }
+                ToggleRow("Require \"Glide\" Wake Word", "Ignore room chatter unless you say \"Glide ...\"", settings.requireWakeWord) { v ->
+                    onUpdate { it.copy(requireWakeWord = v) }
+                }
                 ToggleRow("Auto-Continue After Confirm", "Resume remaining steps after tapping Allow", settings.autoContinueAfterConfirm) { v ->
                     onUpdate { it.copy(autoContinueAfterConfirm = v) }
                 }

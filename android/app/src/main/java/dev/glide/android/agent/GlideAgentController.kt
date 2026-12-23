@@ -93,8 +93,12 @@ class GlideAgentController(context: Context) {
         context = appContext,
         onPartialTranscript = { _liveTranscript.value = it },
         onFinalUtterance = { utterance ->
-            _liveTranscript.value = utterance
-            submitCommand(utterance)
+            val cfg = _settings.value
+            val normalized = extractWakeCommand(utterance, cfg.requireWakeWord)
+            if (normalized != null) {
+                _liveTranscript.value = normalized
+                submitCommand(normalized)
+            }
         },
         onBargeInStop = { trigger ->
             if (_settings.value.bargeInEnabled) {
@@ -229,8 +233,10 @@ class GlideAgentController(context: Context) {
             var reachedTerminal = false
             var mutatedScreen = false
             var stepActionKey = ""
+            val mutatingCommands = commands.filter { it.verb !in setOf("SAY", "DONE", "ASK", "WAIT") }.take(3)
+            val filteredCommands = commands.filter { it.verb in setOf("SAY", "DONE", "ASK", "WAIT") } + mutatingCommands
 
-            for (cmd in commands) {
+            for (cmd in filteredCommands) {
                 if (runGeneration.get() != gen) return
                 when (cmd.verb) {
                     "SAY", "ASK", "DONE" -> {
@@ -301,6 +307,11 @@ class GlideAgentController(context: Context) {
                             }
                             mutatedScreen = true
                             stepActionKey = cmd.toDsl()
+                            if (isSimpleOpenGoal(goal, cmd)) {
+                                _lastResponse.value = "Opened ${cmd.text}"
+                                reachedTerminal = true
+                                break
+                            }
                             if (!cfg.autoContinueAfterConfirm) {
                                 reachedTerminal = true
                                 break
@@ -312,6 +323,11 @@ class GlideAgentController(context: Context) {
                             }
                             mutatedScreen = true
                             stepActionKey = cmd.toDsl()
+                            if (isSimpleOpenGoal(goal, cmd)) {
+                                _lastResponse.value = "Opened ${cmd.text}"
+                                reachedTerminal = true
+                                break
+                            }
                         }
                     }
                 }
@@ -490,6 +506,26 @@ class GlideAgentController(context: Context) {
             latencyMs = latencyMs,
         )
         _trace.value = (listOf(entry) + _trace.value).take(120)
+    }
+
+    private fun extractWakeCommand(raw: String, requireWakeWord: Boolean): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        val wakePrefixes = listOf("hey glide ", "hey glide, ", "ok glide ", "glide ", "glide, ")
+        for (prefix in wakePrefixes) {
+            if (lower.startsWith(prefix)) {
+                return trimmed.substring(prefix.length).trim().takeIf { it.isNotEmpty() }
+            }
+        }
+        return if (requireWakeWord) null else trimmed
+    }
+
+    private fun isSimpleOpenGoal(goal: String, cmd: ActionCommand): Boolean {
+        if (cmd.verb != "OPEN" && cmd.verb != "LAUNCH") return false
+        val g = goal.trim().lowercase()
+        val multiStepMarkers = listOf(" and ", " then ", "search", "type", "play", "tap", "scroll", "send", "click")
+        return (g.startsWith("open ") || g.startsWith("launch ")) && multiStepMarkers.none { it in g }
     }
 
     private fun sampleFallbackSnapshot(): UiSnapshot = UiSnapshot(

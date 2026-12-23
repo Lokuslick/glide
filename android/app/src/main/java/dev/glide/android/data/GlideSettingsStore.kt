@@ -19,6 +19,7 @@ data class GlideSettings(
     val maxAutoSteps: Int = 12,
     val autoContinueAfterConfirm: Boolean = true,
     val continuousListening: Boolean = true,
+    val requireWakeWord: Boolean = false,
     val uiSettleTimeoutMs: Long = 900L,
 )
 
@@ -44,6 +45,7 @@ class GlideSettingsStore(context: Context) {
         maxAutoSteps = prefs.getInt(KEY_MAX_STEPS, 12).coerceIn(1, 30),
         autoContinueAfterConfirm = prefs.getBoolean(KEY_AUTO_CONTINUE, true),
         continuousListening = prefs.getBoolean(KEY_CONTINUOUS, true),
+        requireWakeWord = prefs.getBoolean(KEY_WAKE_WORD, false),
         uiSettleTimeoutMs = prefs.getLong(KEY_SETTLE_MS, 900L).coerceIn(250L, 3000L),
     )
 
@@ -63,6 +65,7 @@ class GlideSettingsStore(context: Context) {
             .putInt(KEY_MAX_STEPS, settings.maxAutoSteps.coerceIn(1, 30))
             .putBoolean(KEY_AUTO_CONTINUE, settings.autoContinueAfterConfirm)
             .putBoolean(KEY_CONTINUOUS, settings.continuousListening)
+            .putBoolean(KEY_WAKE_WORD, settings.requireWakeWord)
             .putLong(KEY_SETTLE_MS, settings.uiSettleTimeoutMs.coerceIn(250L, 3000L))
             .apply()
     }
@@ -95,6 +98,7 @@ class GlideSettingsStore(context: Context) {
         const val KEY_MAX_STEPS = "max_auto_steps"
         const val KEY_AUTO_CONTINUE = "auto_continue_after_confirm"
         const val KEY_CONTINUOUS = "continuous_listening"
+        const val KEY_WAKE_WORD = "require_wake_word"
         const val KEY_SETTLE_MS = "ui_settle_timeout_ms"
     }
 }

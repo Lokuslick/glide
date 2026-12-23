@@ -88,11 +88,17 @@ class GlideAgent:
         )
 
         hist = history or []
+        action_count = 0
         async for line in self.provider.stream_lines(goal, effective_snapshot, hist):
             result.raw_lines.append(line)
             cmd = parse_action_line(line)
             if cmd is None:
                 continue
+            # Cap mutating actions per turn to prevent small-model tap storms (#2..#14).
+            if cmd.verb not in {"SAY", "DONE", "ASK", "WAIT"}:
+                action_count += 1
+                if action_count > 3:
+                    continue
             safety = classify_action(
                 cmd,
                 effective_snapshot,
