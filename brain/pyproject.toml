@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "glide-brain"
+version = "0.1.0"
+description = "Open-source voice-live Android control brain, multi-provider router, ADB bridge, and MCP server."
+readme = "../README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+glide-brain = "glide_brain.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["glide_brain*"]

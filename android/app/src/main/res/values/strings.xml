@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Glide</string>
+    <string name="accessibility_service_label">Glide Voice Control</string>
+    <string name="accessibility_service_description">Lets Glide read the active screen (with password fields masked) and perform voice-approved taps, typing, and navigation.</string>
+</resources>
