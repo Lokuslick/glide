@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit
 class GeminiLiveClient(
     private val onActionLine: (ActionCommand) -> Unit,
     private val onTextChunk: (String) -> Unit,
+    private val onTurnComplete: () -> Unit,
     private val onStatusChange: (Boolean, String) -> Unit,
     private val onError: (String) -> Unit,
 ) {
@@ -28,9 +29,13 @@ class GeminiLiveClient(
         .build()
 
     private var socket: WebSocket? = null
+    private var isOpen = false
     private val lineBuffer = StringBuilder()
 
+    fun isConnected(): Boolean = socket != null && isOpen
+
     fun connect(apiKey: String, model: String) {
+        if (isConnected()) return
         disconnect()
         if (apiKey.isBlank()) {
             onError("Gemini API key is required for Gemini Live mode.")
@@ -70,6 +75,7 @@ class GeminiLiveClient(
                             ),
                     )
                     webSocket.send(setup.toString())
+                    isOpen = true
                     onStatusChange(true, "Gemini Live connected")
                 }
 
@@ -78,11 +84,13 @@ class GeminiLiveClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    isOpen = false
                     socket = null
                     onStatusChange(false, "Gemini Live closed")
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    isOpen = false
                     socket = null
                     onStatusChange(false, "Gemini Live error")
                     onError(t.message ?: "Gemini Live connection failed")
@@ -91,14 +99,18 @@ class GeminiLiveClient(
         )
     }
 
-    fun sendTurn(goal: String, snapshot: UiSnapshot) {
+    fun sendTurn(goal: String, snapshot: UiSnapshot, history: List<String> = emptyList()) {
         val ws = socket ?: run {
             onError("Gemini Live session is not connected.")
             return
         }
         lineBuffer.setLength(0)
+        val histBlock = if (history.isEmpty()) "(none yet)" else history.takeLast(8).joinToString("\n") { "- $it" }
         val parts = JSONArray().put(
-            JSONObject().put("text", "USER GOAL: $goal\n\n${snapshot.toPromptText()}"),
+            JSONObject().put(
+                "text",
+                "USER GOAL: $goal\nPREVIOUS ACTIONS:\n$histBlock\n\n${snapshot.toPromptText()}",
+            ),
         )
         if (!snapshot.screenshotB64.isNullOrBlank()) {
             parts.put(
@@ -127,6 +139,7 @@ class GeminiLiveClient(
     }
 
     fun disconnect() {
+        isOpen = false
         lineBuffer.setLength(0)
         socket?.close(1000, "disconnect")
         socket = null
@@ -149,6 +162,7 @@ class GeminiLiveClient(
         }
         if (serverContent.optBoolean("turnComplete", false)) {
             flushLines(final = true)
+            onTurnComplete()
         }
     }
 

@@ -16,6 +16,10 @@ data class GlideSettings(
     val speakResponses: Boolean = true,
     val sendMaskedScreenshots: Boolean = false,
     val privacyConsentAccepted: Boolean = false,
+    val maxAutoSteps: Int = 12,
+    val autoContinueAfterConfirm: Boolean = true,
+    val continuousListening: Boolean = true,
+    val uiSettleTimeoutMs: Long = 900L,
 )
 
 class GlideSettingsStore(context: Context) {
@@ -37,6 +41,10 @@ class GlideSettingsStore(context: Context) {
         speakResponses = prefs.getBoolean(KEY_SPEAK, true),
         sendMaskedScreenshots = prefs.getBoolean(KEY_SCREENSHOTS, false),
         privacyConsentAccepted = prefs.getBoolean(KEY_CONSENT, false),
+        maxAutoSteps = prefs.getInt(KEY_MAX_STEPS, 12).coerceIn(1, 30),
+        autoContinueAfterConfirm = prefs.getBoolean(KEY_AUTO_CONTINUE, true),
+        continuousListening = prefs.getBoolean(KEY_CONTINUOUS, true),
+        uiSettleTimeoutMs = prefs.getLong(KEY_SETTLE_MS, 900L).coerceIn(250L, 3000L),
     )
 
     fun save(settings: GlideSettings) {
@@ -52,6 +60,10 @@ class GlideSettingsStore(context: Context) {
             .putBoolean(KEY_SPEAK, settings.speakResponses)
             .putBoolean(KEY_SCREENSHOTS, settings.sendMaskedScreenshots)
             .putBoolean(KEY_CONSENT, settings.privacyConsentAccepted)
+            .putInt(KEY_MAX_STEPS, settings.maxAutoSteps.coerceIn(1, 30))
+            .putBoolean(KEY_AUTO_CONTINUE, settings.autoContinueAfterConfirm)
+            .putBoolean(KEY_CONTINUOUS, settings.continuousListening)
+            .putLong(KEY_SETTLE_MS, settings.uiSettleTimeoutMs.coerceIn(250L, 3000L))
             .apply()
     }
 
@@ -67,5 +79,9 @@ class GlideSettingsStore(context: Context) {
         const val KEY_SPEAK = "speak_responses"
         const val KEY_SCREENSHOTS = "send_masked_screenshots"
         const val KEY_CONSENT = "privacy_consent"
+        const val KEY_MAX_STEPS = "max_auto_steps"
+        const val KEY_AUTO_CONTINUE = "auto_continue_after_confirm"
+        const val KEY_CONTINUOUS = "continuous_listening"
+        const val KEY_SETTLE_MS = "ui_settle_timeout_ms"
     }
 }

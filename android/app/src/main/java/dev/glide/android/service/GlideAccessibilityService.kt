@@ -22,10 +22,12 @@ import dev.glide.android.model.ActionCommand
 import dev.glide.android.model.UiBounds
 import dev.glide.android.model.UiElement
 import dev.glide.android.model.UiSnapshot
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
@@ -38,6 +40,7 @@ import kotlin.coroutines.resume
 class GlideAccessibilityService : AccessibilityService() {
 
     private var currentActivity: String = ""
+    private val lastUiChangeMs = AtomicLong(0L)
     private val nodeIndex = mutableMapOf<Int, AccessibilityNodeInfo>()
     var overlayHud: OverlayHudController? = null
         private set
@@ -61,6 +64,27 @@ class GlideAccessibilityService : AccessibilityService() {
         if (event == null) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             currentActivity = event.className?.toString().orEmpty()
+            lastUiChangeMs.set(System.currentTimeMillis())
+        } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            lastUiChangeMs.set(System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Waits briefly for the active window to update and settle after an action
+     * before re-observing for the next autonomous step.
+     */
+    suspend fun waitForUiSettle(sinceMs: Long, maxWaitMs: Long = 900L) {
+        val deadline = System.currentTimeMillis() + maxWaitMs.coerceIn(250L, 3000L)
+        // Initial reaction gap so Android finishes dispatching tap/launch
+        delay(180L)
+        var sawChange = lastUiChangeMs.get() > sinceMs
+        while (System.currentTimeMillis() < deadline) {
+            val now = System.currentTimeMillis()
+            val last = lastUiChangeMs.get()
+            if (last > sinceMs) sawChange = true
+            if (sawChange && now - last >= 180L) return
+            delay(80L)
         }
     }
 
@@ -101,7 +125,7 @@ class GlideAccessibilityService : AccessibilityService() {
 
                 if (meaningful) {
                     val id = nextId++
-                    nodeIndex[id] = AccessibilityNodeInfo.obtain(node)
+                    nodeIndex[id] = node
                     elements.add(
                         UiElement(
                             id = id,
@@ -114,7 +138,7 @@ class GlideAccessibilityService : AccessibilityService() {
                             editable = isEditable,
                             scrollable = isScrollable,
                             checkable = node.isCheckable,
-                            checked = node.isChecked,
+                            checked = readChecked(node),
                             focused = node.isFocused,
                             isPassword = isPassword,
                             enabled = node.isEnabled,
@@ -319,6 +343,9 @@ class GlideAccessibilityService : AccessibilityService() {
         } ?: return false to "App not found: $name"
         return launchPackage(match.activityInfo.packageName)
     }
+
+    @Suppress("DEPRECATION")
+    private fun readChecked(node: AccessibilityNodeInfo): Boolean = node.isChecked
 
     companion object {
         private val _instance = MutableStateFlow<GlideAccessibilityService?>(null)

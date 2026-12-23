@@ -30,6 +30,8 @@ flowchart LR
 
 ## Key Features
 
+- **Always-On Continuous Voice Live (v0.2)**: Runs in a persistent foreground microphone service (`GlideForegroundService`) so Glide keeps listening across apps until you say **"stop"**, **"wait"**, **"cancel"**, or tap **`STOP`** (on the floating pill, header bar, or notification). Automatically pauses the mic while speaking to prevent self-echo, then resumes listening immediately.
+- **Autonomous Multi-Step Loop (v0.2)**: One spoken goal triggers a full `observe → redact → plan → gate → execute → waitForUiSettle → repeat` loop up to your configured step limit (`Max Autonomous Steps`, default `12`) until `DONE` / `ASK`, with a 3× **stall guard**, **mid-task voice steering** (speak a new goal to pivot instantly), and **confirmation pause & resume**.
 - **Voice Live with Barge-In**: Continuous voice listening with short spoken `SAY` / `DONE` feedback. Saying **"stop"**, **"wait"**, or **"cancel"** immediately halts TTS and cancels active automation.
 - **No Root or ADB Required on Phone**: Native Kotlin `AccessibilityService` reads an indexed UI tree (`#1`, `#2`, ...) and dispatches taps, long-presses, typing, scrolls, swipes, and app launches.
 - **Floating HUD & Guide Mode**: Uses `TYPE_ACCESSIBILITY_OVERLAY` (no extra overlay permission prompt) to render a compact Voice Pill with instant `STOP`, animated target reticles over `#N` bounds, and inline Safety Confirmation Cards.

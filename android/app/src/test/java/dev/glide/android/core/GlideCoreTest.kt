@@ -85,4 +85,18 @@ class GlideCoreTest {
         assertTrue(plan.any { it.verb == "TAP" && it.targetId == 2 })
         assertTrue(plan.any { it.verb == "DONE" })
     }
+
+    @Test
+    fun snapshotFingerprintChangesWhenElementsChange() {
+        val a = UiSnapshot(
+            packageName = "com.android.settings",
+            elements = listOf(UiElement(1, "TextView", "Wi-Fi", clickable = true)),
+        )
+        val b = UiSnapshot(
+            packageName = "com.android.settings",
+            elements = listOf(UiElement(1, "TextView", "Bluetooth", clickable = true)),
+        )
+        assertEquals(a.fingerprint(), a.copy().fingerprint())
+        assertTrue(a.fingerprint() != b.fingerprint())
+    }
 }

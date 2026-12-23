@@ -134,6 +134,12 @@ data class UiSnapshot(
 ) {
     fun findElement(id: Int): UiElement? = elements.firstOrNull { it.id == id }
 
+    /** Compact structural signature for detecting when the screen changes or stalls. */
+    fun fingerprint(): String {
+        val sample = elements.take(12).joinToString("|") { "${it.id}:${it.label().take(16)}" }
+        return "$packageName#$activityName#${elements.size}#$sample"
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("package_name", packageName)
         put("activity_name", activityName)

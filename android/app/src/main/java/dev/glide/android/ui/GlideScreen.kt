@@ -43,11 +43,13 @@ import androidx.compose.material.Text
 import androidx.compose.material.TextButton
 import androidx.compose.material.TextFieldDefaults
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -93,6 +95,8 @@ fun GlideScreen(
     val pending by controller.pendingConfirmation.collectAsState()
     val maskedCount by controller.maskedFieldCount.collectAsState()
     val voiceActive by controller.voiceActive.collectAsState()
+    val activeGoal by controller.activeGoal.collectAsState()
+    val currentStep by controller.currentStep.collectAsState()
     val serviceConnected = GlideAccessibilityService.instance.collectAsState().value != null
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -142,6 +146,8 @@ fun GlideScreen(
                     settings = settings,
                     state = state,
                     voiceActive = voiceActive,
+                    activeGoal = activeGoal,
+                    currentStep = currentStep,
                     transcript = transcript,
                     lastResponse = lastResponse,
                     maskedCount = maskedCount,
@@ -302,6 +308,8 @@ private fun ConsoleTab(
     settings: GlideSettings,
     state: AgentState,
     voiceActive: Boolean,
+    activeGoal: String,
+    currentStep: Int,
     transcript: String,
     lastResponse: String,
     maskedCount: Int,
@@ -406,6 +414,35 @@ private fun ConsoleTab(
             }
         }
 
+        if (activeGoal.isNotBlank()) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    backgroundColor = GlidePalette.Violet.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, GlidePalette.Violet.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(14.dp),
+                    elevation = 0.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "AUTONOMOUS STEP $currentStep / ${if (settings.executionMode == ExecutionMode.ACT) settings.maxAutoSteps else 1}",
+                                color = GlidePalette.Violet,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp,
+                            )
+                            Text(activeGoal, color = GlidePalette.TextPrimary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             HudCard {
                 Text("LIVE TRANSCRIPT", color = GlidePalette.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
@@ -456,7 +493,7 @@ private fun ConsoleTab(
                         .clip(RoundedCornerShape(14.dp))
                         .background(GlidePalette.Cyan),
                 ) {
-                    Icon(Icons.Default.Send, contentDescription = "Send", tint = GlidePalette.Bg)
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = GlidePalette.Bg)
                 }
             }
         }
@@ -577,6 +614,33 @@ private fun ProvidersTab(
 
         item {
             HudCard {
+                Text("AUTONOMY & CONTINUOUS VOICE", color = GlidePalette.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                ToggleRow("Continuous Listening", "Keep listening across apps until STOP", settings.continuousListening) { v ->
+                    onUpdate { it.copy(continuousListening = v) }
+                }
+                ToggleRow("Auto-Continue After Confirm", "Resume remaining steps after tapping Allow", settings.autoContinueAfterConfirm) { v ->
+                    onUpdate { it.copy(autoContinueAfterConfirm = v) }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Max Autonomous Steps", color = GlidePalette.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Stops safely after ${settings.maxAutoSteps} steps per command", color = GlidePalette.TextSecondary, fontSize = 11.sp)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { onUpdate { it.copy(maxAutoSteps = (it.maxAutoSteps - 2).coerceAtLeast(2)) } }) {
+                            Icon(Icons.Default.Remove, contentDescription = "Decrease", tint = GlidePalette.Cyan)
+                        }
+                        Text("${settings.maxAutoSteps}", color = GlidePalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        IconButton(onClick = { onUpdate { it.copy(maxAutoSteps = (it.maxAutoSteps + 2).coerceAtMost(30)) } }) {
+                            Icon(Icons.Default.Add, contentDescription = "Increase", tint = GlidePalette.Cyan)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Text("SAFETY & VOICE", color = GlidePalette.TextMuted, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
                 ToggleRow("Strict Safety Gatekeeper", "Confirm pay/send/delete & sensitive apps", settings.strictSafety) { v ->
                     onUpdate { it.copy(strictSafety = v) }

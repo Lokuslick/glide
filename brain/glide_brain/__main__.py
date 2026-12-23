@@ -53,6 +53,13 @@ def main(argv: list[str] | None = None) -> None:
     p_adb.add_argument("--model", default=None)
     p_adb.add_argument("--execute", action="store_true", help="Actually execute safe actions via ADB")
 
+    p_auto = sub.add_parser("adb-auto", help="Run an autonomous multi-step loop over ADB until DONE or max steps")
+    p_auto.add_argument("goal")
+    p_auto.add_argument("--serial", default=None)
+    p_auto.add_argument("--model", default=None)
+    p_auto.add_argument("--max-steps", type=int, default=10)
+    p_auto.add_argument("--execute", action="store_true", help="Execute safe actions (default: dry-run preview)")
+
     sub.add_parser("mcp", help="Run the stdio JSON-RPC MCP server")
 
     args = parser.parse_args(argv)
@@ -94,6 +101,40 @@ def main(argv: list[str] | None = None) -> None:
                     print(f"[SKIPPED {item.safety.level.value}] {item.command.to_dsl()} — {item.safety.reason}")
                     continue
                 print(f"[OK] {item.command.to_dsl()} -> {bridge.execute(item.command, snapshot)}")
+    elif cmd == "adb-auto":
+        if args.model:
+            config.model_spec = args.model
+        bridge = AdbBridge(serial=args.serial)
+        agent = GlideAgent(config)
+        history: list[str] = []
+        max_steps = max(1, min(30, args.max_steps))
+        for step_num in range(1, max_steps + 1):
+            snapshot = bridge.observe()
+            step = asyncio.run(
+                agent.plan_step(args.goal, snapshot, history=history, mode="act" if args.execute else "dry_run")
+            )
+            print(f"\n--- Step {step_num}/{max_steps} ({step.total_latency_ms:.1f}ms) ---")
+            terminal = False
+            for item in step.actions:
+                dsl = item.command.to_dsl()
+                print(f"  [{item.safety.level.value}] {dsl}")
+                if item.command.verb in {"DONE", "ASK"}:
+                    terminal = True
+                    continue
+                if item.command.verb == "SAY":
+                    continue
+                if item.safety.is_blocked or item.safety.needs_confirmation:
+                    print(f"  [STOPPED] {item.safety.reason}")
+                    terminal = True
+                    break
+                if args.execute:
+                    outcome = bridge.execute(item.command, snapshot)
+                    print(f"    -> {outcome}")
+                    history.append(f"{dsl} -> {outcome}")
+                else:
+                    terminal = True
+            if terminal:
+                break
     elif cmd == "mcp":
         run_mcp_stdio(config)
 

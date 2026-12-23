@@ -19,25 +19,35 @@ import dev.glide.android.model.UiSnapshot
 import dev.glide.android.net.BrainWebSocketClient
 import dev.glide.android.net.GeminiLiveClient
 import dev.glide.android.service.GlideAccessibilityService
+import dev.glide.android.service.GlideForegroundService
 import dev.glide.android.voice.VoiceLiveEngine
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Central orchestrator linking VoiceLiveEngine, AccessibilityService,
- * SecureFieldMask, SafetyGatekeeper, and pluggable planning backends.
+ * Central orchestrator for Glide v0.2:
+ * - Always-on continuous Voice Live listening (ForegroundService + auto re-arm until STOP)
+ * - True multi-step autonomous loop: observe -> redact -> plan -> gate -> execute -> waitForUiSettle -> repeat
+ * - Stall guard (stops if screen fingerprint + action repeat 3x)
+ * - Confirmation pause & resume (Allow executes and continues remaining steps automatically)
+ * - Mid-task voice steering (new spoken goal cancels old loop and pivots immediately)
  */
 class GlideAgentController(context: Context) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val settingsStore = GlideSettingsStore(appContext)
     private val traceIdSeq = AtomicLong(1L)
+    private val runGeneration = AtomicLong(0L)
 
     private val _settings = MutableStateFlow(settingsStore.load())
     val settings: StateFlow<GlideSettings> = _settings.asStateFlow()
@@ -48,7 +58,7 @@ class GlideAgentController(context: Context) {
     private val _liveTranscript = MutableStateFlow("")
     val liveTranscript: StateFlow<String> = _liveTranscript.asStateFlow()
 
-    private val _lastResponse = MutableStateFlow("Tap the mic or type a command to start.")
+    private val _lastResponse = MutableStateFlow("Tap the mic orb for continuous Voice Live.")
     val lastResponse: StateFlow<String> = _lastResponse.asStateFlow()
 
     private val _connectionStatus = MutableStateFlow("Offline Demo ready")
@@ -66,8 +76,17 @@ class GlideAgentController(context: Context) {
     private val _voiceActive = MutableStateFlow(false)
     val voiceActive: StateFlow<Boolean> = _voiceActive.asStateFlow()
 
+    private val _activeGoal = MutableStateFlow("")
+    val activeGoal: StateFlow<String> = _activeGoal.asStateFlow()
+
+    private val _currentStep = MutableStateFlow(0)
+    val currentStep: StateFlow<Int> = _currentStep.asStateFlow()
+
     private val history = mutableListOf<String>()
-    private var activeSnapshot: UiSnapshot = UiSnapshot()
+    private var autonomousJob: Job? = null
+    private var pendingStepDeferred: CompletableDeferred<List<ActionCommand>>? = null
+    private var pendingStepBuffer: MutableList<ActionCommand> = mutableListOf()
+    private var pendingConfirmDeferred: CompletableDeferred<Boolean>? = null
     private var lastCommandStartMs = 0L
 
     private val voiceEngine = VoiceLiveEngine(
@@ -83,14 +102,14 @@ class GlideAgentController(context: Context) {
             }
         },
         onListeningChanged = { listening ->
-            if (listening && _agentState.value != AgentState.AWAITING_CONFIRM) {
+            if (listening && _agentState.value == AgentState.IDLE) {
                 setState(AgentState.LISTENING)
             }
         },
         onSpeakingChanged = { speaking ->
-            if (speaking) {
+            if (speaking && autonomousJob?.isActive != true && _agentState.value != AgentState.AWAITING_CONFIRM) {
                 setState(AgentState.SPEAKING)
-            } else if (_agentState.value == AgentState.SPEAKING) {
+            } else if (!speaking && _agentState.value == AgentState.SPEAKING) {
                 setState(if (_voiceActive.value) AgentState.LISTENING else AgentState.IDLE)
             }
         },
@@ -101,31 +120,35 @@ class GlideAgentController(context: Context) {
     )
 
     private val brainClient = BrainWebSocketClient(
-        onActionReceived = { cmd, latencyMs ->
-            scope.launch { handlePlannedCommand(cmd, activeSnapshot, latencyMs) }
+        onActionReceived = { cmd, _ ->
+            pendingStepBuffer.add(cmd)
         },
         onStepComplete = { model, totalMs ->
             _connectionStatus.value = "Brain ($model) · ${totalMs}ms"
-            if (_agentState.value == AgentState.THINKING) {
-                setState(if (_voiceActive.value) AgentState.LISTENING else AgentState.IDLE)
-            }
+            val result = pendingStepBuffer.toList()
+            pendingStepBuffer.clear()
+            pendingStepDeferred?.complete(result)
         },
         onStatusChange = { _, status -> _connectionStatus.value = status },
         onError = { err ->
             _lastResponse.value = err
+            pendingStepDeferred?.complete(emptyList())
             setState(AgentState.ERROR, err)
         },
     )
 
     private val geminiLiveClient = GeminiLiveClient(
-        onActionLine = { cmd ->
-            val latency = (System.currentTimeMillis() - lastCommandStartMs).coerceAtLeast(1L)
-            scope.launch { handlePlannedCommand(cmd, activeSnapshot, latency) }
-        },
+        onActionLine = { cmd -> pendingStepBuffer.add(cmd) },
         onTextChunk = { /* parsed line-by-line above */ },
+        onTurnComplete = {
+            val result = pendingStepBuffer.toList()
+            pendingStepBuffer.clear()
+            pendingStepDeferred?.complete(result)
+        },
         onStatusChange = { _, status -> _connectionStatus.value = status },
         onError = { err ->
             _lastResponse.value = err
+            pendingStepDeferred?.complete(emptyList())
             setState(AgentState.ERROR, err)
         },
     )
@@ -141,13 +164,13 @@ class GlideAgentController(context: Context) {
 
     fun toggleVoiceLive() {
         if (_voiceActive.value) {
-            _voiceActive.value = false
-            voiceEngine.stopListening()
-            setState(AgentState.IDLE)
+            emergencyStop("Voice Live stopped")
         } else {
+            val continuous = _settings.value.continuousListening
             _voiceActive.value = true
-            voiceEngine.startListening(continuous = true)
-            setState(AgentState.LISTENING)
+            GlideForegroundService.startOrUpdate(appContext, "Listening live — say \"stop\" anytime")
+            voiceEngine.startListening(continuous = continuous)
+            setState(AgentState.LISTENING, "Listening")
         }
     }
 
@@ -162,76 +185,262 @@ class GlideAgentController(context: Context) {
             return
         }
 
-        lastCommandStartMs = System.currentTimeMillis()
+        // Mid-task voice steering: cancel any previous autonomous loop cleanly.
+        cancelActiveLoop()
+        val myGen = runGeneration.incrementAndGet()
+        _activeGoal.value = trimmed
+        _currentStep.value = 0
         _liveTranscript.value = trimmed
-        setState(AgentState.THINKING)
+        history.clear()
 
-        scope.launch {
-            val rawSnap = GlideAccessibilityService.instance.value?.captureSnapshot() ?: sampleFallbackSnapshot()
-            val redaction = if (cfg.redactSensitive) {
-                SecureFieldMask.redact(rawSnap)
-            } else {
-                SecureFieldMask.RedactionResult(rawSnap, 0, emptyList())
+        autonomousJob = scope.launch {
+            runAutonomousLoop(trimmed, myGen)
+        }
+    }
+
+    private suspend fun runAutonomousLoop(goal: String, gen: Long) {
+        val maxSteps = if (_settings.value.executionMode == ExecutionMode.ACT) {
+            _settings.value.maxAutoSteps.coerceIn(1, 30)
+        } else {
+            1 // Dry Run / Guide preview a single turn without mutating the screen.
+        }
+
+        var lastFingerprint = ""
+        var lastActionKey = ""
+        var stallCount = 0
+
+        for (step in 1..maxSteps) {
+            if (runGeneration.get() != gen) return
+            val cfg = _settings.value
+            _currentStep.value = step
+            setState(AgentState.THINKING, "Step $step/$maxSteps")
+            updateForegroundIfActive("Step $step/$maxSteps: $goal")
+
+            lastCommandStartMs = System.currentTimeMillis()
+            val snapshot = captureRedactedSnapshot(cfg)
+            val currentFingerprint = snapshot.fingerprint()
+
+            val commands = planSingleStep(goal, snapshot, cfg)
+            if (runGeneration.get() != gen) return
+
+            val latency = (System.currentTimeMillis() - lastCommandStartMs).coerceAtLeast(1L)
+            if (commands.isEmpty()) {
+                appendTrace("NO_ACTION", RiskLevel.SAFE, "STOP", "No action returned from planner", latency)
+                _lastResponse.value = "Finished — no further actions returned."
+                break
             }
-            _maskedFieldCount.value = redaction.maskedCount
 
-            val screenshotB64 = if (needsRemote && cfg.sendMaskedScreenshots) {
-                GlideAccessibilityService.instance.value?.captureMaskedScreenshot(redaction.maskedBounds)
-            } else {
-                null
-            }
-            val finalSnapshot = redaction.snapshot.copy(screenshotB64 = screenshotB64)
-            activeSnapshot = finalSnapshot
+            var reachedTerminal = false
+            var mutatedScreen = false
+            var stepActionKey = ""
 
-            when (cfg.providerMode) {
-                ProviderMode.DEMO -> {
-                    val commands = DryRunPlanner.plan(trimmed, finalSnapshot)
-                    val latency = (System.currentTimeMillis() - lastCommandStartMs).coerceAtLeast(1L)
-                    commands.forEach { cmd ->
-                        handlePlannedCommand(cmd, finalSnapshot, latency)
+            for (cmd in commands) {
+                if (runGeneration.get() != gen) return
+                when (cmd.verb) {
+                    "SAY", "ASK", "DONE" -> {
+                        val spoken = cmd.text.orEmpty()
+                        _lastResponse.value = spoken
+                        if (cfg.speakResponses && spoken.isNotBlank()) {
+                            voiceEngine.speak(spoken)
+                        }
+                        appendTrace(cmd.toDsl(), RiskLevel.SAFE, cmd.verb, spoken, latency)
+                        if (cmd.verb == "DONE" || cmd.verb == "ASK") {
+                            reachedTerminal = true
+                        }
                     }
-                    if (_agentState.value == AgentState.THINKING) {
-                        setState(if (_voiceActive.value) AgentState.LISTENING else AgentState.IDLE)
+                    "WAIT" -> {
+                        val ms = (cmd.durationMs ?: 500).toLong().coerceIn(100L, 5000L)
+                        appendTrace(cmd.toDsl(), RiskLevel.SAFE, "WAIT", "${ms}ms", latency)
+                        delay(ms)
+                    }
+                    else -> {
+                        val decision = SafetyGatekeeper.classify(cmd, snapshot, strict = cfg.strictSafety)
+                        if (decision.isBlocked) {
+                            appendTrace(cmd.toDsl(), decision.level, "BLOCKED", decision.reason, latency)
+                            _lastResponse.value = "Blocked: ${decision.reason}"
+                            reachedTerminal = true
+                            break
+                        }
+
+                        val targetBounds = cmd.targetId?.let { snapshot.findElement(it)?.bounds }
+                        if (targetBounds != null) {
+                            GlideAccessibilityService.instance.value?.overlayHud?.showTargetHighlight(
+                                targetBounds,
+                                "Step $step · ${cmd.toDsl()}",
+                            )
+                        }
+
+                        if (cfg.executionMode == ExecutionMode.DRY_RUN || cfg.executionMode == ExecutionMode.GUIDE) {
+                            appendTrace(cmd.toDsl(), decision.level, cfg.executionMode.name, "Preview only — no tap sent", latency)
+                            history.add("${cmd.toDsl()} [preview]")
+                            continue
+                        }
+
+                        if (decision.needsConfirmation) {
+                            val pending = PendingConfirmation(cmd, decision, snapshot)
+                            val confirmDeferred = CompletableDeferred<Boolean>()
+                            pendingConfirmDeferred = confirmDeferred
+                            _pendingConfirmation.value = pending
+                            setState(AgentState.AWAITING_CONFIRM, "Confirm")
+                            GlideAccessibilityService.instance.value?.overlayHud?.showConfirmation(pending)
+                            appendTrace(cmd.toDsl(), decision.level, "CONFIRM", decision.reason, latency)
+                            if (cfg.speakResponses) {
+                                voiceEngine.speak("Please confirm ${cmd.verb.lowercase()}.")
+                            }
+                            val approved = confirmDeferred.await()
+                            pendingConfirmDeferred = null
+                            _pendingConfirmation.value = null
+                            GlideAccessibilityService.instance.value?.overlayHud?.dismissConfirmation()
+                            if (runGeneration.get() != gen) return
+                            if (!approved) {
+                                appendTrace(cmd.toDsl(), decision.level, "DENIED", decision.reason, 0L)
+                                _lastResponse.value = "Denied: ${cmd.toDsl()}"
+                                if (cfg.speakResponses) voiceEngine.speak("Cancelled that action.")
+                                reachedTerminal = true
+                                break
+                            }
+                            if (!executeNow(cmd, snapshot, decision.level, latency)) {
+                                reachedTerminal = true
+                                break
+                            }
+                            mutatedScreen = true
+                            stepActionKey = cmd.toDsl()
+                            if (!cfg.autoContinueAfterConfirm) {
+                                reachedTerminal = true
+                                break
+                            }
+                        } else {
+                            if (!executeNow(cmd, snapshot, decision.level, latency)) {
+                                reachedTerminal = true
+                                break
+                            }
+                            mutatedScreen = true
+                            stepActionKey = cmd.toDsl()
+                        }
                     }
                 }
-                ProviderMode.BRAIN_SERVER -> {
-                    brainClient.connect(cfg.brainWsUrl)
-                    val sent = brainClient.sendStep(trimmed, finalSnapshot, history, cfg.executionMode)
-                    if (!sent) {
-                        _lastResponse.value = "Connecting to Brain server… retry once connected."
-                    }
+            }
+
+            if (reachedTerminal) break
+
+            // Stall detector: guard against repeating identical actions on an unchanged screen.
+            if (currentFingerprint == lastFingerprint && stepActionKey.isNotEmpty() && stepActionKey == lastActionKey) {
+                stallCount++
+                if (stallCount >= 3) {
+                    _lastResponse.value = "Paused — screen did not change after 3 attempts."
+                    appendTrace("STALL_GUARD", RiskLevel.CAUTION, "PAUSED", _lastResponse.value, 0L)
+                    if (cfg.speakResponses) voiceEngine.speak("Paused because the screen isn't changing.")
+                    break
                 }
-                ProviderMode.GEMINI_LIVE -> {
-                    geminiLiveClient.connect(cfg.geminiApiKey, cfg.geminiLiveModel)
-                    geminiLiveClient.sendTurn(trimmed, finalSnapshot)
+            } else {
+                stallCount = 0
+                lastFingerprint = currentFingerprint
+                lastActionKey = stepActionKey
+            }
+
+            if (mutatedScreen && step < maxSteps) {
+                GlideAccessibilityService.instance.value?.waitForUiSettle(
+                    sinceMs = lastCommandStartMs,
+                    maxWaitMs = cfg.uiSettleTimeoutMs,
+                ) ?: delay(350L)
+            }
+        }
+
+        if (runGeneration.get() == gen) {
+            if (_currentStep.value >= maxSteps && _settings.value.executionMode == ExecutionMode.ACT) {
+                appendTrace("MAX_STEPS", RiskLevel.CAUTION, "STOP", "Reached $maxSteps step limit", 0L)
+            }
+            _activeGoal.value = ""
+            _currentStep.value = 0
+            updateForegroundIfActive("Listening live — say \"stop\" anytime")
+            setState(if (_voiceActive.value) AgentState.LISTENING else AgentState.IDLE)
+        }
+    }
+
+    private suspend fun captureRedactedSnapshot(cfg: GlideSettings): UiSnapshot {
+        val rawSnap = GlideAccessibilityService.instance.value?.captureSnapshot() ?: sampleFallbackSnapshot()
+        val redaction = if (cfg.redactSensitive) {
+            SecureFieldMask.redact(rawSnap)
+        } else {
+            SecureFieldMask.RedactionResult(rawSnap, 0, emptyList())
+        }
+        _maskedFieldCount.value = redaction.maskedCount
+        val needsRemote = cfg.providerMode != ProviderMode.DEMO
+        val screenshotB64 = if (needsRemote && cfg.sendMaskedScreenshots) {
+            GlideAccessibilityService.instance.value?.captureMaskedScreenshot(redaction.maskedBounds)
+        } else {
+            null
+        }
+        return redaction.snapshot.copy(screenshotB64 = screenshotB64)
+    }
+
+    private suspend fun planSingleStep(
+        goal: String,
+        snapshot: UiSnapshot,
+        cfg: GlideSettings,
+    ): List<ActionCommand> {
+        return when (cfg.providerMode) {
+            ProviderMode.DEMO -> DryRunPlanner.plan(goal, snapshot)
+            ProviderMode.BRAIN_SERVER -> {
+                brainClient.connect(cfg.brainWsUrl)
+                // Brief grace wait on first connect.
+                if (!brainClient.isConnected()) delay(450L)
+                val deferred = CompletableDeferred<List<ActionCommand>>()
+                pendingStepBuffer.clear()
+                pendingStepDeferred = deferred
+                val sent = brainClient.sendStep(goal, snapshot, history, cfg.executionMode)
+                if (!sent) {
+                    pendingStepDeferred = null
+                    _lastResponse.value = "Brain server unreachable at ${cfg.brainWsUrl}"
+                    return emptyList()
+                }
+                withTimeoutOrNull(25_000L) { deferred.await() }.orEmpty().also {
+                    pendingStepDeferred = null
+                }
+            }
+            ProviderMode.GEMINI_LIVE -> {
+                geminiLiveClient.connect(cfg.geminiApiKey, cfg.geminiLiveModel)
+                if (!geminiLiveClient.isConnected()) delay(650L)
+                val deferred = CompletableDeferred<List<ActionCommand>>()
+                pendingStepBuffer.clear()
+                pendingStepDeferred = deferred
+                geminiLiveClient.sendTurn(goal, snapshot, history)
+                withTimeoutOrNull(25_000L) { deferred.await() }.orEmpty().also {
+                    pendingStepDeferred = null
                 }
             }
         }
     }
 
     fun resolveConfirmation(approved: Boolean) {
-        val pending = _pendingConfirmation.value ?: return
-        _pendingConfirmation.value = null
-        GlideAccessibilityService.instance.value?.overlayHud?.dismissConfirmation()
-        if (!approved) {
-            appendTrace(pending.command.toDsl(), pending.decision.level, "DENIED", pending.decision.reason, 0L)
-            _lastResponse.value = "Denied: ${pending.command.toDsl()}"
-            setState(AgentState.IDLE)
-            return
-        }
-        executeNow(pending.command, pending.snapshot, pending.decision.level, 0L)
+        pendingConfirmDeferred?.complete(approved)
     }
 
     fun emergencyStop(reason: String = "Stopped by user") {
+        runGeneration.incrementAndGet()
+        cancelActiveLoop()
         _voiceActive.value = false
         voiceEngine.stopListening()
         voiceEngine.stopSpeaking()
         brainClient.sendCancel()
-        _pendingConfirmation.value = null
-        GlideAccessibilityService.instance.value?.overlayHud?.dismissConfirmation()
+        GlideForegroundService.stop(appContext)
+        _activeGoal.value = ""
+        _currentStep.value = 0
         _lastResponse.value = reason
         appendTrace("STOP", RiskLevel.SAFE, "HALTED", reason, 0L)
         setState(AgentState.PAUSED, "Stopped")
+    }
+
+    private fun cancelActiveLoop() {
+        autonomousJob?.cancel()
+        autonomousJob = null
+        pendingStepDeferred?.cancel()
+        pendingStepDeferred = null
+        pendingStepBuffer.clear()
+        pendingConfirmDeferred?.complete(false)
+        pendingConfirmDeferred = null
+        _pendingConfirmation.value = null
+        GlideAccessibilityService.instance.value?.overlayHud?.dismissConfirmation()
     }
 
     fun clearTrace() {
@@ -240,71 +449,31 @@ class GlideAgentController(context: Context) {
     }
 
     fun destroy() {
+        cancelActiveLoop()
         voiceEngine.destroy()
         brainClient.disconnect()
         geminiLiveClient.disconnect()
+        GlideForegroundService.stop(appContext)
     }
 
-    private fun handlePlannedCommand(cmd: ActionCommand, snapshot: UiSnapshot, latencyMs: Long) {
-        val cfg = _settings.value
-        if (cmd.verb == "SAY" || cmd.verb == "ASK" || cmd.verb == "DONE") {
-            val spoken = cmd.text.orEmpty()
-            _lastResponse.value = spoken
-            if (cfg.speakResponses && spoken.isNotBlank()) {
-                voiceEngine.speak(spoken)
-            }
-            appendTrace(cmd.toDsl(), RiskLevel.SAFE, cmd.verb, spoken, latencyMs)
-            return
-        }
-
-        val decision = SafetyGatekeeper.classify(cmd, snapshot, strict = cfg.strictSafety)
-        if (decision.isBlocked) {
-            appendTrace(cmd.toDsl(), decision.level, "BLOCKED", decision.reason, latencyMs)
-            _lastResponse.value = "Blocked: ${decision.reason}"
-            return
-        }
-
-        val targetBounds = cmd.targetId?.let { snapshot.findElement(it)?.bounds }
-        if (targetBounds != null) {
-            GlideAccessibilityService.instance.value?.overlayHud?.showTargetHighlight(
-                targetBounds,
-                cmd.toDsl(),
-            )
-        }
-
-        if (cfg.executionMode == ExecutionMode.DRY_RUN || cfg.executionMode == ExecutionMode.GUIDE) {
-            appendTrace(cmd.toDsl(), decision.level, cfg.executionMode.name, "Preview only — no tap sent", latencyMs)
-            history.add("${cmd.toDsl()} [preview]")
-            return
-        }
-
-        if (decision.needsConfirmation) {
-            val pending = PendingConfirmation(cmd, decision, snapshot)
-            _pendingConfirmation.value = pending
-            setState(AgentState.AWAITING_CONFIRM)
-            GlideAccessibilityService.instance.value?.overlayHud?.showConfirmation(pending)
-            appendTrace(cmd.toDsl(), decision.level, "CONFIRM", decision.reason, latencyMs)
-            if (cfg.speakResponses) {
-                voiceEngine.speak("Confirmation required before ${cmd.verb.lowercase()}.")
-            }
-            return
-        }
-
-        executeNow(cmd, snapshot, decision.level, latencyMs)
-    }
-
-    private fun executeNow(cmd: ActionCommand, snapshot: UiSnapshot, risk: RiskLevel, latencyMs: Long) {
+    private fun executeNow(cmd: ActionCommand, snapshot: UiSnapshot, risk: RiskLevel, latencyMs: Long): Boolean {
         val service = GlideAccessibilityService.instance.value
         if (service == null) {
             appendTrace(cmd.toDsl(), risk, "NO_SERVICE", "Enable Glide Accessibility Service first", latencyMs)
             _lastResponse.value = "Enable Glide in Accessibility Settings to run live actions."
-            return
+            return false
         }
-        setState(AgentState.ACTING)
+        setState(AgentState.ACTING, cmd.verb)
         val (ok, detail) = service.executeAction(cmd, snapshot)
         history.add("${cmd.toDsl()} -> $detail")
         appendTrace(cmd.toDsl(), risk, if (ok) "OK" else "FAIL", detail, latencyMs)
-        setState(if (_voiceActive.value) AgentState.LISTENING else AgentState.IDLE)
+        return ok
+    }
+
+    private fun updateForegroundIfActive(status: String) {
+        if (_voiceActive.value) {
+            GlideForegroundService.startOrUpdate(appContext, status)
+        }
     }
 
     private fun setState(state: AgentState, subtitle: String = "") {
@@ -322,7 +491,7 @@ class GlideAgentController(context: Context) {
             detail = detail,
             latencyMs = latencyMs,
         )
-        _trace.value = (listOf(entry) + _trace.value).take(80)
+        _trace.value = (listOf(entry) + _trace.value).take(120)
     }
 
     private fun sampleFallbackSnapshot(): UiSnapshot = UiSnapshot(
