@@ -69,7 +69,7 @@ python3 -m unittest tests/test_brain.py -v
 python3 -m glide_brain serve --model ollama:qwen2.5:7b
 
 # Cloud providers (set the corresponding env var)
-GEMINI_API_KEY=... python3 -m glide_brain serve --model gemini:gemini-2.5-flash
+GEMINI_API_KEY=... python3 -m glide_brain serve --model gemini:gemini-helium
 OPENAI_API_KEY=... python3 -m glide_brain serve --model openai:gpt-4.1-mini
 ANTHROPIC_API_KEY=... python3 -m glide_brain serve --model anthropic:claude-sonnet-4-20250514
 OPENROUTER_API_KEY=... python3 -m glide_brain serve --model openrouter:google/gemini-2.5-flash

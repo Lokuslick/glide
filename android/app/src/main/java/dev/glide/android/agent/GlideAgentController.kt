@@ -138,18 +138,11 @@ class GlideAgentController(context: Context) {
     )
 
     private val geminiLiveClient = GeminiLiveClient(
-        onActionLine = { cmd -> pendingStepBuffer.add(cmd) },
-        onTextChunk = { /* parsed line-by-line above */ },
-        onTurnComplete = {
-            val result = pendingStepBuffer.toList()
-            pendingStepBuffer.clear()
-            pendingStepDeferred?.complete(result)
-        },
         onStatusChange = { _, status -> _connectionStatus.value = status },
         onError = { err ->
             _lastResponse.value = err
-            pendingStepDeferred?.complete(emptyList())
-            setState(AgentState.ERROR, err)
+            appendTrace("GEMINI_ERR", RiskLevel.CAUTION, "ERROR", err, 0L)
+            setState(AgentState.ERROR, "API Error")
         },
     )
 
@@ -180,7 +173,10 @@ class GlideAgentController(context: Context) {
         val cfg = _settings.value
         val needsRemote = cfg.providerMode != ProviderMode.DEMO
         if (needsRemote && !cfg.privacyConsentAccepted) {
-            _lastResponse.value = "Accept privacy consent before sending screen context remotely."
+            val msg = "Accept privacy consent in Providers before sending screen context."
+            _lastResponse.value = msg
+            appendTrace("CONSENT", RiskLevel.CAUTION, "PAUSED", msg, 0L)
+            if (cfg.speakResponses) voiceEngine.speak("Please accept privacy consent first.")
             setState(AgentState.PAUSED)
             return
         }
@@ -399,15 +395,13 @@ class GlideAgentController(context: Context) {
                 }
             }
             ProviderMode.GEMINI_LIVE -> {
-                geminiLiveClient.connect(cfg.geminiApiKey, cfg.geminiLiveModel)
-                if (!geminiLiveClient.isConnected()) delay(650L)
-                val deferred = CompletableDeferred<List<ActionCommand>>()
-                pendingStepBuffer.clear()
-                pendingStepDeferred = deferred
-                geminiLiveClient.sendTurn(goal, snapshot, history)
-                withTimeoutOrNull(25_000L) { deferred.await() }.orEmpty().also {
-                    pendingStepDeferred = null
-                }
+                geminiLiveClient.requestStep(
+                    apiKey = cfg.geminiApiKey,
+                    model = cfg.geminiLiveModel,
+                    goal = goal,
+                    snapshot = snapshot,
+                    history = history,
+                )
             }
         }
     }

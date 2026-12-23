@@ -172,6 +172,7 @@ fun GlideScreen(
                     onSelectMode = { mode -> controller.updateSettings { it.copy(executionMode = mode) } },
                     onOpenAccessibility = onOpenAccessibilitySettings,
                     onRequestMic = onRequestMicPermission,
+                    onOpenConsent = { showConsentDialog = true },
                 )
                 1 -> ProvidersTab(
                     settings = settings,
@@ -320,6 +321,7 @@ private fun ConsoleTab(
     onSelectMode: (ExecutionMode) -> Unit,
     onOpenAccessibility: () -> Unit,
     onRequestMic: () -> Unit,
+    onOpenConsent: () -> Unit,
 ) {
     var typedGoal by remember { mutableStateOf("") }
     val pulse = rememberInfiniteTransition(label = "orb")
@@ -366,6 +368,50 @@ private fun ConsoleTab(
                             fontSize = 13.sp,
                         )
                     }
+                }
+            }
+        }
+
+        if (settings.executionMode != ExecutionMode.ACT) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectMode(ExecutionMode.ACT) },
+                    backgroundColor = GlidePalette.Amber.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, GlidePalette.Amber.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(12.dp),
+                    elevation = 0.dp,
+                ) {
+                    Text(
+                        "${settings.executionMode.label} mode is preview-only (won't tap or open apps). Tap here to switch to Act.",
+                        color = GlidePalette.Amber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
+            }
+        }
+
+        if (settings.providerMode != ProviderMode.DEMO && !settings.privacyConsentAccepted) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenConsent() },
+                    backgroundColor = GlidePalette.Violet.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, GlidePalette.Violet.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(12.dp),
+                    elevation = 0.dp,
+                ) {
+                    Text(
+                        "Privacy consent required before calling Gemini / Brain. Tap here to accept.",
+                        color = GlidePalette.Violet,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(12.dp),
+                    )
                 }
             }
         }

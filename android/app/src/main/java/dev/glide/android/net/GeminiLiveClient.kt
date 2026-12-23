@@ -3,108 +3,75 @@ package dev.glide.android.net
 import dev.glide.android.core.ActionProtocol
 import dev.glide.android.model.ActionCommand
 import dev.glide.android.model.UiSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Direct Android WebSocket client for Google Gemini Live API (`BidiGenerateContent`).
- * Lets users control their Android phone directly with a Gemini API key — no laptop required!
+ * Direct Android HTTPS client for Google Gemini (`v1beta` generateContent).
+ * Uses `gemini-helium` by default (replaces retired `gemini-2.0-flash-live-001`
+ * and avoids fragile WebSocket handshake timeouts on mobile networks).
  */
 class GeminiLiveClient(
-    private val onActionLine: (ActionCommand) -> Unit,
-    private val onTextChunk: (String) -> Unit,
-    private val onTurnComplete: () -> Unit,
     private val onStatusChange: (Boolean, String) -> Unit,
     private val onError: (String) -> Unit,
 ) {
     private val client = OkHttpClient.Builder()
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private var socket: WebSocket? = null
-    private var isOpen = false
-    private val lineBuffer = StringBuilder()
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    fun isConnected(): Boolean = socket != null && isOpen
+    private val systemPrompt = """
+        You are Glide, a fast autonomous voice-first Android screen agent.
+        You receive the user's spoken goal, previous actions, and a compact indexed Android UI tree (#1, #2, ...).
+        Respond ONLY with short line-by-line action commands (no markdown fences, no prose).
 
-    fun connect(apiKey: String, model: String) {
-        if (isConnected()) return
-        disconnect()
-        if (apiKey.isBlank()) {
-            onError("Gemini API key is required for Gemini Live mode.")
-            return
+        Available commands:
+        - TAP #N | TAP x y
+        - LONG_PRESS #N
+        - TYPE #N "text"
+        - SCROLL up|down|left|right [#N]
+        - SWIPE x1 y1 x2 y2
+        - OPEN "App Name"        (launch installed app by display name, e.g. OPEN "Settings")
+        - LAUNCH com.pkg.name    (launch by Android package name)
+        - BACK | HOME | RECENTS | NOTIFICATIONS | QUICK_SETTINGS
+        - SAY "brief update"     (under 12 words)
+        - WAIT ms
+        - ASK "question"         (if ambiguous)
+        - DONE "short summary"   (ONLY when the entire user goal is complete)
+
+        Rules:
+        1. Prefer element IDs (#N) over raw coordinates.
+        2. Never read or type into [REDACTED] or password fields.
+        3. Emit 1 to 3 lines per turn, then wait for the refreshed screen.
+    """.trimIndent()
+
+    suspend fun requestStep(
+        apiKey: String,
+        model: String,
+        goal: String,
+        snapshot: UiSnapshot,
+        history: List<String>,
+    ): List<ActionCommand> = withContext(Dispatchers.IO) {
+        val cleanKey = apiKey.trim()
+        if (cleanKey.isEmpty()) {
+            onStatusChange(false, "Missing Gemini API key")
+            onError("Paste your Gemini API key in Providers.")
+            return@withContext emptyList()
         }
-        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=$apiKey"
-        val request = Request.Builder().url(url).build()
-        socket = client.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    val setup = JSONObject().put(
-                        "setup",
-                        JSONObject()
-                            .put("model", model.ifBlank { "models/gemini-2.0-flash-live-001" })
-                            .put(
-                                "generationConfig",
-                                JSONObject()
-                                    .put("responseModalities", JSONArray().put("TEXT"))
-                                    .put("temperature", 0.1),
-                            )
-                            .put(
-                                "systemInstruction",
-                                JSONObject().put(
-                                    "parts",
-                                    JSONArray().put(
-                                        JSONObject().put(
-                                            "text",
-                                            "You are Glide, a voice-first Android screen agent. " +
-                                                "Reply ONLY with line-by-line commands: TAP #N, LONG_PRESS #N, " +
-                                                "TYPE #N \"text\", SCROLL up|down|left|right, OPEN \"App\", " +
-                                                "BACK, HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, SAY \"...\", DONE \"...\". " +
-                                                "Never interact with [REDACTED] or password fields.",
-                                        ),
-                                    ),
-                                ),
-                            ),
-                    )
-                    webSocket.send(setup.toString())
-                    isOpen = true
-                    onStatusChange(true, "Gemini Live connected")
-                }
 
-                override fun onMessage(webSocket: WebSocket, text: String) {
-                    handleServerMessage(text)
-                }
+        val cleanModel = normalizeModel(model)
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent"
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    isOpen = false
-                    socket = null
-                    onStatusChange(false, "Gemini Live closed")
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    isOpen = false
-                    socket = null
-                    onStatusChange(false, "Gemini Live error")
-                    onError(t.message ?: "Gemini Live connection failed")
-                }
-            },
-        )
-    }
-
-    fun sendTurn(goal: String, snapshot: UiSnapshot, history: List<String> = emptyList()) {
-        val ws = socket ?: run {
-            onError("Gemini Live session is not connected.")
-            return
-        }
-        lineBuffer.setLength(0)
         val histBlock = if (history.isEmpty()) "(none yet)" else history.takeLast(8).joinToString("\n") { "- $it" }
         val parts = JSONArray().put(
             JSONObject().put(
@@ -115,69 +82,85 @@ class GeminiLiveClient(
         if (!snapshot.screenshotB64.isNullOrBlank()) {
             parts.put(
                 JSONObject().put(
-                    "inlineData",
+                    "inline_data",
                     JSONObject()
-                        .put("mimeType", "image/jpeg")
+                        .put("mime_type", "image/jpeg")
                         .put("data", snapshot.screenshotB64),
                 ),
             )
         }
-        val payload = JSONObject().put(
-            "clientContent",
-            JSONObject()
-                .put(
-                    "turns",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("role", "user")
-                            .put("parts", parts),
-                    ),
-                )
-                .put("turnComplete", true),
-        )
-        ws.send(payload.toString())
-    }
 
-    fun disconnect() {
-        isOpen = false
-        lineBuffer.setLength(0)
-        socket?.close(1000, "disconnect")
-        socket = null
-    }
+        val bodyJson = JSONObject()
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.1)
+                    .put("maxOutputTokens", 256),
+            )
 
-    private fun handleServerMessage(raw: String) {
-        val root = runCatching { JSONObject(raw) }.getOrNull() ?: return
-        val serverContent = root.optJSONObject("serverContent") ?: return
-        val modelTurn = serverContent.optJSONObject("modelTurn")
-        val parts = modelTurn?.optJSONArray("parts")
-        if (parts != null) {
-            for (i in 0 until parts.length()) {
-                val chunk = parts.optJSONObject(i)?.optString("text").orEmpty()
-                if (chunk.isNotEmpty()) {
-                    onTextChunk(chunk)
-                    lineBuffer.append(chunk)
-                    flushLines(final = false)
+        val request = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", cleanKey)
+            .addHeader("Content-Type", "application/json")
+            .post(bodyJson.toString().toRequestBody(jsonMediaType))
+            .build()
+
+        try {
+            client.newCall(request).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val errMsg = runCatching {
+                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                    }.getOrDefault("").ifBlank { raw.take(200) }
+                    val summary = "Gemini HTTP ${resp.code}: $errMsg"
+                    onStatusChange(false, "Gemini HTTP ${resp.code}")
+                    onError(summary)
+                    return@withContext emptyList()
                 }
+                val root = JSONObject(raw)
+                val candidates = root.optJSONArray("candidates")
+                if (candidates == null || candidates.length() == 0) {
+                    onError("Gemini returned no candidates.")
+                    return@withContext emptyList()
+                }
+                val outParts = candidates.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                val text = buildString {
+                    if (outParts != null) {
+                        for (i in 0 until outParts.length()) {
+                            val chunk = outParts.optJSONObject(i)?.optString("text").orEmpty()
+                            if (chunk.isNotEmpty()) appendLine(chunk)
+                        }
+                    }
+                }.trim()
+                onStatusChange(true, "Gemini ($cleanModel)")
+                ActionProtocol.parseBlock(text)
             }
-        }
-        if (serverContent.optBoolean("turnComplete", false)) {
-            flushLines(final = true)
-            onTurnComplete()
+        } catch (exc: Exception) {
+            val msg = "Gemini error: ${exc.message ?: exc.javaClass.simpleName}"
+            onStatusChange(false, "Gemini unreachable")
+            onError(msg)
+            emptyList()
         }
     }
 
-    private fun flushLines(final: Boolean) {
-        while (true) {
-            val nl = lineBuffer.indexOf('\n')
-            if (nl == -1) break
-            val line = lineBuffer.substring(0, nl)
-            lineBuffer.delete(0, nl + 1)
-            ActionProtocol.parseLine(line)?.let(onActionLine)
-        }
-        if (final && lineBuffer.isNotEmpty()) {
-            val tail = lineBuffer.toString()
-            lineBuffer.setLength(0)
-            ActionProtocol.parseLine(tail)?.let(onActionLine)
+    fun disconnect() = Unit
+
+    companion object {
+        const val DEFAULT_MODEL = "gemini-helium"
+
+        fun normalizeModel(raw: String): String {
+            val stripped = raw.trim().removePrefix("models/")
+            return when {
+                stripped.isBlank() -> DEFAULT_MODEL
+                stripped.startsWith("gemini-2.0") -> DEFAULT_MODEL
+                stripped.startsWith("gemini-2.5") -> DEFAULT_MODEL
+                stripped.startsWith("gemini-1.5") -> DEFAULT_MODEL
+                else -> stripped
+            }
         }
     }
 }

@@ -16,7 +16,7 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "gemini": {
         "kind": "gemini",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "gemini-helium",
         "api_key_env": "GEMINI_API_KEY",
     },
     "openai": {
@@ -121,7 +121,7 @@ class BrainConfig:
         model_spec = os.environ.get("GLIDE_MODEL", "")
         if not model_spec:
             if os.environ.get("GEMINI_API_KEY"):
-                model_spec = "gemini:gemini-2.5-flash"
+                model_spec = "gemini:gemini-helium"
             elif os.environ.get("OPENAI_API_KEY"):
                 model_spec = "openai:gpt-4.1-mini"
             elif os.environ.get("ANTHROPIC_API_KEY"):

@@ -4,6 +4,7 @@ import dev.glide.android.model.RiskLevel
 import dev.glide.android.model.UiBounds
 import dev.glide.android.model.UiElement
 import dev.glide.android.model.UiSnapshot
+import dev.glide.android.net.GeminiLiveClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -98,5 +99,13 @@ class GlideCoreTest {
         )
         assertEquals(a.fingerprint(), a.copy().fingerprint())
         assertTrue(a.fingerprint() != b.fingerprint())
+    }
+
+    @Test
+    fun migratesDeprecatedGeminiModelsToHelium() {
+        assertEquals("gemini-helium", GeminiLiveClient.normalizeModel("models/gemini-2.0-flash-live-001"))
+        assertEquals("gemini-helium", GeminiLiveClient.normalizeModel("gemini-2.5-flash"))
+        assertEquals("gemini-helium", GeminiLiveClient.normalizeModel(""))
+        assertEquals("gemini-3.5-flash-lite", GeminiLiveClient.normalizeModel("models/gemini-3.5-flash-lite"))
     }
 }

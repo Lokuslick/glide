@@ -9,7 +9,7 @@ data class GlideSettings(
     val providerMode: ProviderMode = ProviderMode.DEMO,
     val brainWsUrl: String = "ws://10.0.2.2:8765/ws",
     val geminiApiKey: String = "",
-    val geminiLiveModel: String = "models/gemini-2.0-flash-live-001",
+    val geminiLiveModel: String = "gemini-helium",
     val strictSafety: Boolean = true,
     val redactSensitive: Boolean = true,
     val bargeInEnabled: Boolean = true,
@@ -34,7 +34,7 @@ class GlideSettingsStore(context: Context) {
         }.getOrDefault(ProviderMode.DEMO),
         brainWsUrl = prefs.getString(KEY_BRAIN_URL, "ws://10.0.2.2:8765/ws").orEmpty(),
         geminiApiKey = prefs.getString(KEY_GEMINI_KEY, "").orEmpty(),
-        geminiLiveModel = prefs.getString(KEY_GEMINI_MODEL, "models/gemini-2.0-flash-live-001").orEmpty(),
+        geminiLiveModel = migrateGeminiModel(prefs.getString(KEY_GEMINI_MODEL, "gemini-helium").orEmpty()),
         strictSafety = prefs.getBoolean(KEY_STRICT_SAFETY, true),
         redactSensitive = prefs.getBoolean(KEY_REDACT, true),
         bargeInEnabled = prefs.getBoolean(KEY_BARGE_IN, true),
@@ -65,6 +65,19 @@ class GlideSettingsStore(context: Context) {
             .putBoolean(KEY_CONTINUOUS, settings.continuousListening)
             .putLong(KEY_SETTLE_MS, settings.uiSettleTimeoutMs.coerceIn(250L, 3000L))
             .apply()
+    }
+
+    private fun migrateGeminiModel(raw: String): String {
+        val cleaned = raw.trim().removePrefix("models/")
+        return if (cleaned.isBlank() ||
+            cleaned.startsWith("gemini-2.0") ||
+            cleaned.startsWith("gemini-2.5") ||
+            cleaned.startsWith("gemini-1.5")
+        ) {
+            "gemini-helium"
+        } else {
+            cleaned
+        }
     }
 
     private companion object {
