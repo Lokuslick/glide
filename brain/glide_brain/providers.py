@@ -170,15 +170,19 @@ class OpenAICompatProvider(BaseProvider):
 
     def complete_sync(self, goal: str, snapshot: UiSnapshot, history: list[str]) -> str:
         url = f"{self.base_url}/chat/completions"
-        payload = {
+        payload: dict[str, object] = {
             "model": self.model,
-            "temperature": 0.1,
-            "max_tokens": 256,
+            "temperature": 0.0,
+            "max_tokens": 128,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": _build_user_message(goal, snapshot, history)},
             ],
         }
+        if self.name == "ollama":
+            # Keep the model warm in Apple Silicon unified memory for near-zero latency.
+            payload["keep_alive"] = "30m"
+            payload["options"] = {"num_ctx": 2048, "num_predict": 128}
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"

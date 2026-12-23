@@ -46,7 +46,7 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     "ollama": {
         "kind": "openai_compat",
         "base_url": "http://127.0.0.1:11434/v1",
-        "default_model": "qwen2.5:7b",
+        "default_model": "qwen2.5:1.5b",
         "api_key_env": "",
     },
     "lmstudio": {
