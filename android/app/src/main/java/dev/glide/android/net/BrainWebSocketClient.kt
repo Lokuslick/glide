@@ -4,6 +4,8 @@ import dev.glide.android.core.ActionProtocol
 import dev.glide.android.model.ActionCommand
 import dev.glide.android.model.ExecutionMode
 import dev.glide.android.model.UiSnapshot
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -25,17 +27,29 @@ class BrainWebSocketClient(
     private val onError: (String) -> Unit,
 ) {
     private val client = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
     private var socket: WebSocket? = null
+    @Volatile
+    private var isOpen = false
     private var currentUrl: String = ""
+    private var connectDeferred: CompletableDeferred<Boolean>? = null
 
-    fun isConnected(): Boolean = socket != null
+    fun isConnected(): Boolean = socket != null && isOpen
+
+    suspend fun awaitConnected(url: String, timeoutMs: Long = 5000L): Boolean {
+        if (isConnected() && currentUrl == url) return true
+        val deferred = CompletableDeferred<Boolean>()
+        connectDeferred = deferred
+        connect(url)
+        return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
+    }
 
     fun connect(url: String) {
-        if (socket != null && currentUrl == url) return
+        if (isConnected() && currentUrl == url) return
         disconnect()
         currentUrl = url
         val request = Request.Builder().url(url).build()
@@ -43,6 +57,9 @@ class BrainWebSocketClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    isOpen = true
+                    connectDeferred?.complete(true)
+                    connectDeferred = null
                     onStatusChange(true, "Connected to Glide Brain")
                 }
 
@@ -51,12 +68,18 @@ class BrainWebSocketClient(
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    isOpen = false
                     socket = null
+                    connectDeferred?.complete(false)
+                    connectDeferred = null
                     onStatusChange(false, "Disconnected ($code)")
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    isOpen = false
                     socket = null
+                    connectDeferred?.complete(false)
+                    connectDeferred = null
                     onStatusChange(false, "Brain unreachable")
                     onError(t.message ?: "WebSocket connection failed")
                 }
@@ -87,6 +110,9 @@ class BrainWebSocketClient(
     }
 
     fun disconnect() {
+        isOpen = false
+        connectDeferred?.complete(false)
+        connectDeferred = null
         socket?.close(1000, "client closing")
         socket = null
     }

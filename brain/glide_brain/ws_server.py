@@ -205,6 +205,10 @@ class GlideBrainServer:
                     request_id = msg.get("request_id")
                     try:
                         step = await self.agent.plan_step(goal, snapshot, history=history, mode=mode)
+                        print(
+                            f"[Brain] step goal={goal!r} -> {[a.command.to_dsl() for a in step.actions]} "
+                            f"({step.total_latency_ms:.1f}ms)"
+                        )
                         if cancelled:
                             continue
                         for planned in step.actions:

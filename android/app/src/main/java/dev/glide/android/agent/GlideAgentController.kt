@@ -378,9 +378,13 @@ class GlideAgentController(context: Context) {
         return when (cfg.providerMode) {
             ProviderMode.DEMO -> DryRunPlanner.plan(goal, snapshot)
             ProviderMode.BRAIN_SERVER -> {
-                brainClient.connect(cfg.brainWsUrl)
-                // Brief grace wait on first connect.
-                if (!brainClient.isConnected()) delay(450L)
+                val connected = brainClient.awaitConnected(cfg.brainWsUrl)
+                if (!connected) {
+                    val err = "Cannot reach Brain server at ${cfg.brainWsUrl} (check Mac Firewall / Wi-Fi)"
+                    _lastResponse.value = err
+                    appendTrace("BRAIN_CONN", RiskLevel.CAUTION, "UNREACHABLE", err, 0L)
+                    return emptyList()
+                }
                 val deferred = CompletableDeferred<List<ActionCommand>>()
                 pendingStepBuffer.clear()
                 pendingStepDeferred = deferred
