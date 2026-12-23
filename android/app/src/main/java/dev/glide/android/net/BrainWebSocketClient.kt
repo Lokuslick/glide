@@ -41,16 +41,23 @@ class BrainWebSocketClient(
     fun isConnected(): Boolean = socket != null && isOpen
 
     suspend fun awaitConnected(url: String, timeoutMs: Long = 5000L): Boolean {
-        if (isConnected() && currentUrl == url) return true
+        val normalized = normalizeWsUrl(url)
+        if (isConnected() && currentUrl == normalized) return true
+        disconnect()
         val deferred = CompletableDeferred<Boolean>()
         connectDeferred = deferred
-        connect(url)
+        openSocket(normalized)
         return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: false
     }
 
     fun connect(url: String) {
-        if (isConnected() && currentUrl == url) return
+        val normalized = normalizeWsUrl(url)
+        if (isConnected() && currentUrl == normalized) return
         disconnect()
+        openSocket(normalized)
+    }
+
+    private fun openSocket(url: String) {
         currentUrl = url
         val request = Request.Builder().url(url).build()
         socket = client.newWebSocket(
@@ -138,6 +145,19 @@ class BrainWebSocketClient(
             "error" -> {
                 onError(msg.optString("message", "Brain error"))
             }
+        }
+    }
+
+    companion object {
+        fun normalizeWsUrl(raw: String): String {
+            var u = raw.trim()
+            if (u.startsWith("http://")) u = "ws://" + u.removePrefix("http://")
+            else if (u.startsWith("https://")) u = "wss://" + u.removePrefix("https://")
+            else if (!u.startsWith("ws://") && !u.startsWith("wss://")) u = "ws://$u"
+            if (!u.endsWith("/ws")) {
+                u = u.trimEnd('/') + "/ws"
+            }
+            return u
         }
     }
 }
